@@ -2,6 +2,7 @@ local economy = require("bws_economy")
 local placement = require("bws_placement")
 local quote = require("bws_quote")
 
+local native = require("bws_native")
 local paidBuild = {}
 local site = "/Game/Blueprints/Fabrication/BP_Location_Fabricator.BP_Location_Fabricator_C"
 local placeItem = "/Script/Voyage.VoyageLocationFabricatorPlacementComponent:PlaceItem"
@@ -111,11 +112,10 @@ local function giveCable(inventory, item, count)
     return math.max(0, math.min(count, inventory:GetNumItems(item) - before))
 end
 
-function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanillaRange, log, activeWorld)
-    local socket = baseSocketPath .. ":"
+function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, activeWorld)
     local ledger = economy.newLedger()
     local fresh, read, attempts, paidActors = {}, {}, {}, {}
-    local registered = false
+    local registered, lifecycle = false, false
     local status = "waiting for wall socket functions"
 
     local function socketId(actor)
@@ -221,59 +221,43 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
         local frame = context:get()
         local recipe = valid(frame) and frame.FabricationItemOrPattern
         if valid(recipe or nil) and socketItemType(recipe) == entry then
-            local id = socketId(actor)
-            fresh[actor:GetAddress()] = id or false
-            if id then
-                read[id] = true
-            end
+            -- A restored actor can be reattached. Its link or BWS3 receipt
+            -- takes precedence over any fabrication notification.
+            if not native.free(actor) then return end
+            local payload, indices = readReceipt(actor)
+            if not indices or (payload and payload ~= clearedReceipt) then return end
+            fresh[actor:GetAddress()] = {id = socketId(actor), name = actor:GetFullName()}
         end
     end
 
-    local function checkPair(context, other, ok)
-        if ok:get() ~= true then
-            return
+    local function state(actor)
+        local entry = socketType(actor)
+        if not entry or not inActiveWorld(actor) or not native.free(actor) then return end
+        local id, readable
+        if entry.cablePath then
+            id, readable = restore(actor)
+            if not readable then return end
+        else
+            id = socketId(actor)
         end
-        local first, second = context:get(), other:get()
-        local entry = socketType(first)
-        if not entry or not valid(second) then
-            return
+        local marker = fresh[actor:GetAddress()]
+        if marker and (marker.name ~= actor:GetFullName() or (marker.id and marker.id ~= id)) then
+            marker, fresh[actor:GetAddress()] = nil, nil
         end
-        local distance = first:GetDistanceTo(second)
-        if type(distance) ~= "number" or distance > range or quote.hasPartnerReference(first) == true then
-            ok:set(false)
-            return
-        end
-        local firstAddress, secondAddress = first:GetAddress(), second:GetAddress()
-        if socketType(second) ~= entry or not activeWorld() or
-            (fresh[firstAddress] == nil and fresh[secondAddress] == nil) or
-            not inActiveWorld(first) or not inActiveWorld(second) then
-            if distance > vanillaRange then
-                ok:set(false)
-            end
-            return
-        end
-        local firstId, secondId = socketId(first), socketId(second)
-        local firstNew = fresh[firstAddress] ~= nil and (fresh[firstAddress] == firstId or fresh[firstAddress] == false)
-        local secondNew = fresh[secondAddress] ~= nil and (fresh[secondAddress] == secondId or fresh[secondAddress] == false)
-        if not (firstNew or secondNew) then
-            if distance > vanillaRange then
-                ok:set(false)
-            end
-            return
-        end
-        if not entry.cablePath then
-            return
-        end
-        -- The caller reads this out parameter immediately before setting either PairedModule.
-        ok:set(false)
+        if marker and id then marker.id = id end
+        local partner = id and ledger:partner(id)
+        if id and ledger:hasRecord(id) and not partner then return end
+        return {id = id, partner = partner, paid = partner and ledger:amount(id),
+            fresh = marker ~= nil, limit = range, standard = vanillaRange}
+    end
+
+    local function debit(first, second, entry, firstId, secondId)
         if not firstId or not secondId or firstId == secondId or attempts[firstId] or attempts[secondId] then
             return
         end
-        local _, firstReadable = restore(first)
-        local _, secondReadable = restore(second)
         local firstPort, secondPort = first.VoyageModuleSocketView, second.VoyageModuleSocketView
         local world = first:GetWorld()
-        if not firstReadable or not secondReadable or ledger:hasRecord(firstId)
+        if ledger:hasRecord(firstId)
             or ledger:hasRecord(secondId) or not same(world, second:GetWorld())
             or not valid(firstPort) or not valid(secondPort) then
             return
@@ -287,24 +271,24 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
         end
         local before = inventory:GetNumItems(cable)
         if before < count then
-            log(("%s socket needs %d cable(s); player has %d"):format(entry.kind, count, before))
+            local marker = fresh[first:GetAddress()]
+            local message = ("%s socket needs %d cable(s); player has %d"):format(entry.kind, count, before)
+            if marker and marker.shortage ~= message then
+                marker.shortage = message
+                log(message)
+            end
             return
         end
 
-        local ownerId, partnerId = firstId, secondId
-        if not firstNew then
-            ownerId, partnerId = secondId, firstId
-        end
-        local tx = {first = firstId, second = secondId, owner = ownerId, partner = partnerId,
+        local tx = {owner = firstId, partner = secondId,
             count = count, inventory = inventory, cable = cable, type = entry}
         attempts[firstId], attempts[secondId] = tx, tx
         local called, removed = pcall(function()
             return inventory:RemoveItem(cable, count, -1, true)
         end)
         local debit = math.max(0, math.min(count, before - inventory:GetNumItems(cable)))
-        local owner = tx.owner == firstId and first or second
         if not called or removed ~= count or debit ~= count then
-            compensate(tx, owner, debit)
+            compensate(tx, first, debit)
             attempts[firstId], attempts[secondId] = nil, nil
             log(entry.kind .. " socket payment did not match the requested cable count")
             return
@@ -314,35 +298,17 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
             or not writeReceipt(second, economy.receipt("paired", firstId, count)) then
             writeReceipt(first, clearedReceipt)
             writeReceipt(second, clearedReceipt)
-            compensate(tx, owner, count)
+            compensate(tx, first, count)
             attempts[firstId], attempts[secondId] = nil, nil
             log(entry.kind .. " socket payment rolled back because its save tags could not be written")
             return
         end
-        ok:set(true)
-        tx.armed = true
+        return tx
     end
 
-    local function finishPair(context, other, ok)
-        local first, second = context:get(), other:get()
-        local entry = socketType(first)
-        if not entry or socketType(second) ~= entry then
-            return
-        end
-        if not entry.cablePath then
-            if ok:get() == true then
-                fresh[first:GetAddress()], fresh[second:GetAddress()] = nil, nil
-            end
-            return
-        end
-        local firstId, secondId = socketId(first), socketId(second)
-        local tx = firstId and attempts[firstId]
-        if not tx or not tx.armed or tx.first ~= firstId or tx.second ~= secondId then
-            return
-        end
-        tx.armed = false
-        -- In the target Blueprint Ok becomes true only after both PairedModule writes.
-        if ok:get() == true and ledger:recordBuild(tx.owner, tx.partner, tx.count) and ledger:confirmPair(firstId, secondId) then
+    local function finishPair(first, second, tx, success)
+        local firstId, secondId = tx.owner, tx.partner
+        if success and ledger:recordBuild(tx.owner, tx.partner, tx.count) and ledger:confirmPair(firstId, secondId) then
             fresh[first:GetAddress()], fresh[second:GetAddress()] = nil, nil
             read[firstId], read[secondId] = true, true
             rememberPaidActor(first, firstId, tx.type)
@@ -351,19 +317,56 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
         else
             writeReceipt(first, clearedReceipt)
             writeReceipt(second, clearedReceipt)
-            compensate(tx, tx.owner == firstId and first or second, tx.count)
+            compensate(tx, first, tx.count)
             log(tx.type.kind .. " pairing was not confirmed after the cable debit")
         end
         attempts[firstId], attempts[secondId] = nil, nil
     end
 
-    local function onSocketEndPlay(context, _, reason)
+    local function connect(first, second)
+        if not lifecycle or not activeWorld() then return false end
+        local entry = socketType(first)
+        if not entry or socketType(second) ~= entry then return false end
+        local a, b = state(first), state(second)
+        if not a or not b then return false end
+        if b.fresh and not a.fresh then first, second, a, b = second, first, b, a end
+        local recovering = a.partner or b.partner
+        if recovering and (a.partner ~= b.id or b.partner ~= a.id or a.paid ~= b.paid) then return false end
+        if not registered and not recovering then return false end
+        local building = a.fresh or b.fresh
+        local limit = (recovering or building) and range or vanillaRange
+        if not native.canPair(first, second, limit) then return false end
+        local tx
+        if entry.cablePath and building and not recovering then
+            tx = debit(first, second, entry, a.id, b.id)
+            if not tx then return false, true end
+        end
+        local ok, result = pcall(native.connect, first, second, limit)
+        local success = ok and result == true
+        if tx then finishPair(first, second, tx, success) end
+        if not ok then log("Native pairing failed: " .. tostring(result)) end
+        if success then
+            fresh[first:GetAddress()], fresh[second:GetAddress()] = nil, nil
+            if recovering then log("Restored paid pair " .. a.id .. " / " .. b.id .. " without debit") end
+        end
+        return success, true
+    end
+
+    local function scan(actors)
+        if lifecycle and activeWorld() then native.scan(actors, state, connect) end
+    end
+
+    local function onSocketEndPlay(context, reason)
         local actor = context:get()
+        if not actor then return end
+        local address = actor:GetAddress()
+        if not paidActors[address] and not fresh[address] and not socketType(actor) then return end
         local kind = type(reason)
         local ended = kind == "number" and reason or reason:get()
-        local address = actor:GetAddress()
+        if type(ended) ~= "number" then return end
+        ended = ended & 255 -- UE4SS wraps the one-byte EEndPlayReason as IntProperty
         local receipt = paidActors[address]
-        if not receipt and ended == destroyedReason then
+        if not receipt and ended == destroyedReason and valid(actor) then
             local entry = socketType(actor)
             if entry and entry.cablePath and inActiveWorld(actor) then
                 trackSocket(actor)
@@ -428,9 +431,6 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
     local hooks = {
         {placeItem, checkPlacement},
         {site .. ":AttachSpawnedActor", markBuilt},
-        {socket .. "CanPair", checkPair},
-        {socket .. "PairModule", finishPair},
-        {socket .. "CustomEvent", onSocketEndPlay},
     }
 
     local function reset()
@@ -444,11 +444,9 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
         end
         local required = {
             inventoryClass .. "GetNumItems", inventoryClass .. "RemoveItem",
-            inventoryClass .. "AddItem",
+            inventoryClass .. "AddItem", native.class .. ":CanPair",
+            native.class .. ":PairModule", native.class .. ":IsValidSurfacePairing",
         }
-        for _, hook in ipairs(hooks) do
-            required[#required + 1] = hook[1]
-        end
         for _, path in ipairs(required) do
             if not valid(StaticFindObject(path)) then
                 status = "waiting for " .. path
@@ -456,10 +454,10 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
             end
         end
 
-        local function protect(callback, duringTravel)
+        local function protect(callback)
             if callback then
                 return function(...)
-                    if registered and IsInGameThread() and (duringTravel or activeWorld()) then
+                    if (registered or callback == onSocketEndPlay) and IsInGameThread() and activeWorld() then
                         local ok, result = pcall(callback, ...)
                         if ok then
                             return result
@@ -469,10 +467,22 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
                 end
             end
         end
+        if not lifecycle then
+            RegisterEndPlayPreHook(protect(onSocketEndPlay))
+            lifecycle = true
+        end
+        -- Restoring paid pairs and handling teardown must not wait for
+        -- the fabrication site blueprint to be loaded.
+        for _, hook in ipairs(hooks) do
+            if not valid(StaticFindObject(hook[1])) then
+                status = "waiting for " .. hook[1]
+                return
+            end
+        end
         local installed = {}
         for _, hook in ipairs(hooks) do
             local ok, pre, post = pcall(RegisterHook, hook[1],
-                protect(hook[2], hook[2] == checkPair), protect(hook[3]))
+                protect(hook[2]))
             if not ok then
                 for _, installedHook in ipairs(installed) do
                     UnregisterHook(installedHook[1], installedHook[2], installedHook[3])
@@ -498,7 +508,7 @@ function paidBuild.new(baseSocketPath, socketType, socketItemType, range, vanill
         end
     end
 
-    return register, function() return status end, availableCable, trackSocket, reset
+    return register, function() return status end, availableCable, trackSocket, reset, scan, connect
 end
 
 return paidBuild

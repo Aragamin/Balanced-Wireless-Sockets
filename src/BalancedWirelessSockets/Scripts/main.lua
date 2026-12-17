@@ -33,16 +33,14 @@ for _, config in ipairs(cableTypes) do
     socketTypes[#socketTypes + 1] = entry
     socketTypesByClass["BlueprintGeneratedClass " .. entry.classPath] = entry
 end
--- The four other Blueprint classes inherit these functions from Electric.
-local baseSocketPath = socketTypes[1].classPath
+local native = require("bws_native")
 local vanillaRange = 500
 local targetRange = vanillaRange * 10
 local reported = {}
 local mapLoading = false
 local worldGeneration = 0
 local activeWorldAddress, queuedGeneration
-local rangeRestoreRegistered = false
-local rangesRestored = 0
+local lifecycleReady = false
 
 local function log(message)
     print(prefix .. message .. "\n")
@@ -113,70 +111,28 @@ local function paidItemType(item)
     return entry and entry.cablePath and entry or nil
 end
 
-local function applyRange(socket)
-    local entry = socketType(socket)
-    if not entry then
-        return false
-    end
-
-    local default = isDefault(socket, entry)
-    if not default and socket:GetFullName():find(".Default__", 1, true) then
-        return false
-    end
-    local range = socket.Range
-    if type(range) ~= "number" or range == targetRange then
-        return false
-    end
-
-    socket.Range = targetRange
-    local label = entry.kind .. (default and " class default" or " instance")
-    logOnce(label, ("%s Range applied: %s -> %d"):format(label, tostring(range), targetRange))
-    return true
-end
-
-local function tryApply(socket)
-    local ok, changed = pcall(applyRange, socket)
-    if not ok then
-        logOnce("read/write error", "Could not apply wall socket Range: " .. tostring(changed))
-        return false
-    end
-    return changed
-end
-
-local function registerRangeRestore()
-    local path = baseSocketPath .. ":OnPersistentActorPostLoad"
-    if rangeRestoreRegistered or not valid(StaticFindObject(path)) then
-        return
-    end
-    local registered, failure = pcall(RegisterHook, path, function(context)
-        if IsInGameThread() then
-            local ok, reason = pcall(function()
-                local socket = context:get()
-                if socketInstanceType(socket) and quote.hasPartnerReference(socket) == true and tryApply(socket) then
-                    rangesRestored = rangesRestored + 1
-                end
-            end)
-            if not ok then
-                logOnce("socket range restore", "Could not preserve saved wall socket range: " .. tostring(reason))
-            end
+local function beginSocket(context)
+    if not IsInGameThread() then return end
+    local actor = context:get()
+    if socketInstanceType(actor) then
+        if not native.guard(actor, targetRange) then
+            logOnce("guard", "Wall socket range fields unavailable")
         end
-    end)
-    if registered then
-        rangeRestoreRegistered = true
-    else
-        logOnce("socket range restore hook", "Could not register saved wall socket range hook: " .. tostring(failure))
     end
 end
 
 local placementLoaded, placement = pcall(require, "bws_placement")
 local paymentLoaded, payment = pcall(require, "bws_paid_build")
-local registerPayment, paymentStatus, availableCable, trackSocket, resetPayment
+local registerPayment, paymentStatus, availableCable, trackSocket, resetPayment, scanSockets
 if paymentLoaded then
-    registerPayment, paymentStatus, availableCable, trackSocket, resetPayment =
-        payment.new(baseSocketPath, socketInstanceType, socketItemType, targetRange, vanillaRange, log, activeWorld)
+    registerPayment, paymentStatus, availableCable, trackSocket, resetPayment, scanSockets =
+        payment.new(socketInstanceType, socketItemType, targetRange, vanillaRange, log, activeWorld)
 end
-local registerPlacement = placementLoaded and
-    placement.new(paidSocketType, paidItemType, targetRange, log, availableCable, activeWorld)
+local registerPlacement, resetPlacement
+if placementLoaded then
+    registerPlacement, resetPlacement =
+        placement.new(paidSocketType, paidItemType, targetRange, log, availableCable, activeWorld)
+end
 
 local function tryRegisterPayment()
     if registerPayment then
@@ -198,36 +154,27 @@ local function tryRegisterPlacement()
 end
 
 local function sweep()
-    registerRangeRestore()
     tryRegisterPlacement()
     tryRegisterPayment()
     local world = playerWorld()
     activeWorldAddress = valid(world) and world:GetAddress() or nil
-    if not activeWorldAddress then
-        return
-    end
+    if not activeWorldAddress or not lifecycleReady then return end
 
-    local count = 0
     for _, entry in ipairs(socketTypes) do
-        tryApply(StaticFindObject(entry.defaultPath))
+        -- GenerateLocation reads the class default for both preview checks.
+        local default = StaticFindObject(entry.defaultPath)
+        if valid(default) and type(default.Range) == "number" and default.Range ~= targetRange then
+            default.Range = targetRange
+        end
+        local group = {}
         for _, socket in ipairs(FindAllOf(entry.className) or {}) do
-            if socketInstanceType(socket) == entry and isActiveWorld(socket:GetWorld()) and
-                not socket:IsActorBeingDestroyed() then
-                if tryApply(socket) then
-                    count = count + 1
-                end
-                if trackSocket and entry.cablePath then
-                    trackSocket(socket)
-                end
+            if socketInstanceType(socket) == entry and isActiveWorld(socket:GetWorld())
+                and not socket:IsActorBeingDestroyed() and native.guard(socket, targetRange) then
+                group[#group + 1] = socket
+                if trackSocket and entry.cablePath then trackSocket(socket) end
             end
         end
-    end
-    if count > 0 then
-        log(("Updated %d loaded wall socket instance(s)"):format(count))
-    end
-    if rangesRestored > 0 then
-        log(("Applied range during restore for %d previously paired wall socket(s)"):format(rangesRestored))
-        rangesRestored = 0
+        if scanSockets and #group > 1 then scanSockets(group) end
     end
 end
 
@@ -260,12 +207,24 @@ if not paymentLoaded then
     log("Could not load paid construction: " .. tostring(payment))
 end
 
-if EngineTickAvailable and EGameThreadMethod and EGameThreadMethod.EngineTick then
+local function poll()
+    if not mapLoading then scheduleSweep() end
+    ExecuteInGameThreadWithDelay(1000, poll)
+end
+
+if EngineTickAvailable and EGameThreadMethod and EGameThreadMethod.EngineTick and paymentLoaded and
+    type(RegisterBeginPlayPreHook) == "function" and type(RegisterEndPlayPreHook) == "function"
+    and type(ExecuteInGameThreadWithDelay) == "function" then
+    RegisterBeginPlayPreHook(function(context)
+        local ok, err = pcall(beginSocket, context)
+        if not ok then logOnce("begin", "BeginPlay failed: " .. tostring(err)) end
+    end)
+    lifecycleReady = true
     RegisterLoadMapPreHook(function()
         mapLoading = true
         worldGeneration = worldGeneration + 1
         activeWorldAddress, queuedGeneration = nil, nil
-        rangesRestored = 0
+        if resetPlacement then resetPlacement() end
         if resetPayment then
             resetPayment()
         end
@@ -286,9 +245,9 @@ if EngineTickAvailable and EGameThreadMethod and EGameThreadMethod.EngineTick th
     if paymentLoaded then
         NotifyOnNewObject(payment.siteClass, scheduleSweep)
     end
-    scheduleSweep()
+    poll()
 else
-    log("Wall socket initialization requires the UE4SS EngineTick hook")
+    log("Requires payment module and UE4SS EngineTick, BeginPlay, EndPlay and delayed game thread callbacks")
 end
 if type(RegisterConsoleCommandHandler) == "function" then
     local ok, reason = pcall(function()
@@ -304,4 +263,4 @@ if type(RegisterConsoleCommandHandler) == "function" then
         log("Could not register bws_quote: " .. tostring(reason))
     end
 end
-log("Ready 0.4.4: preserve saved wall socket partners")
+if lifecycleReady then log("0.5.0 initialized for native wall sockets") end

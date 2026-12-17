@@ -5,7 +5,7 @@ local quote = require("bws_quote")
 local socket = "/Game/Blueprints/Modules/Utility/Wireless/BP_WallSocket_Electric.BP_WallSocket_Electric_C:"
 local site = "/Game/Blueprints/Fabrication/BP_Location_Fabricator.BP_Location_Fabricator_C:"
 local place = "/Script/Voyage.VoyageLocationFabricatorPlacementComponent:PlaceItem"
-local endPlay = socket .. "CustomEvent"
+local endPlay = "EndPlay"
 local inventoryLibrary = "/Script/Voyage.Default__VoyageBlueprintLibrary"
 local hooks, objects, loadedActors = {}, {}, {}
 local function parameter(value)
@@ -55,6 +55,19 @@ local function actor(id, x, z, kind, savedTags)
             return {ToString = function() return (value.peer or value.savedPartner) and "/Game/World.Socket" or "None" end}
         end}
     end}
+    value.SocketMesh, value.SocketView = object("Mesh"), value.VoyageModuleSocketView
+    value.Range, value.UnpairMargin = 1, 5099
+    function value:CanPair(other)
+        assert(self.Range == 5000 or self.Range == 500)
+        return not self.peer and not other.peer and not self.invalidSurface and self:GetDistanceTo(other) <= self.Range
+    end
+    function value:PairModule(other)
+        assert(self:CanPair(other))
+        if self.fail then error("rejected") end
+        if self.reject then return false end
+        self.peer, other.peer = other, self
+        return true
+    end
     value.Tags = {}
     for _, tag in ipairs(savedTags or {"fixture.original"}) do
         value.Tags[#value.Tags + 1] = FName(tag, EFindName.FNAME_Add)
@@ -110,7 +123,11 @@ function controller:GetWorld() return world end
 function controller.Pawn:GetWorld() return world end
 objects[inventoryLibrary] = object(inventoryLibrary)
 objects[inventoryLibrary].GetPlayerInventoryFromPawn = function() return backpack end
-function StaticFindObject(path) return objects[path] or object(path) end
+function StaticFindObject(path)
+    if path:find(socket, 1, true) then return nil end
+    return objects[path] or object(path)
+end
+function RegisterEndPlayPreHook(hook) hooks[endPlay] = {hook} end
 function RegisterHook(path, pre, post) hooks[path] = {pre, post}; return 1, 2 end
 function IsInGameThread() return true end
 function FindFirstOf(name) assert(name == "VoyagePlayerController"); return controller end
@@ -123,16 +140,16 @@ quote.linkedSocket = function(endpoint) return endpoint.peer end
 local first, second = actor(1, 0, 0), actor(2, 1200, 1600)
 local quoted = 20
 placement.findPlan = function() return {partner = first, count = quoted} end
-local availableCable, trackSocket, resetPayment
+local availableCable, trackSocket, resetPayment, scan, connect
 local function startMod()
     hooks = {}
-    local register, status, available, track, reset = paidBuild.new(socket:sub(1, -2),
+    local register, status, available, track, reset, sweep, pair = paidBuild.new(
         function(value) return value and value.socketType end,
         function(item) return recipeTypes[item] end, 5000, 500, log,
         function() return currentWorld and currentWorld:GetAddress() end)
     register()
     assert(status() == "active for electric, gas, water and fuel sockets")
-    availableCable, trackSocket, resetPayment = available, track, reset
+    availableCable, trackSocket, resetPayment, scan, connect = available, track, reset, sweep, pair
 end
 startMod()
 assert(availableCable(world, types.Electric) == 19)
@@ -151,14 +168,11 @@ local function markBuilt(value)
 end
 
 local function doPair(a, b, completes)
-    local accepted = parameter(true)
-    hooks[socket .. "CanPair"][1](parameter(a), parameter(b), accepted)
-    if accepted:get() and completes then
-        a.peer, b.peer = b, a
-    end
-    local success = accepted:get() and completes
-    hooks[socket .. "PairModule"][1](parameter(a), parameter(b), parameter(success))
-    return accepted:get()
+    a.reject = not completes
+    local result = connect(a,b)
+    a.reject = nil
+    assert(a.Range == 1 and b.Range == 1)
+    return result
 end
 
 local function receipt(value)
@@ -187,7 +201,7 @@ local function endSocket(value, reason)
     if reason == 0 and value.peer then
         value.peer.peer, value.peer = nil, nil
     end
-    hooks[endPlay][1](parameter(value), parameter(value), parameter(reason))
+    hooks[endPlay][1](parameter(value), parameter(reason))
 end
 
 local old = actor(101, 0, 0)
@@ -208,7 +222,7 @@ assert(not doPair(second, first, false) and removeCalls == 0)
 stock, removeLimit = 20, 7
 assert(not doPair(second, first, true) and stock == 20 and addCalls == 1)
 removeLimit = nil
-assert(doPair(second, first, false) and stock == 20 and addCalls == 2)
+assert(not doPair(second, first, false) and stock == 20 and addCalls == 2)
 duringRemove = function() assert(not doPair(second, first, true)) end
 assert(doPair(second, first, true) and stock == 0 and removeCalls == 3)
 duringRemove = nil
@@ -221,7 +235,7 @@ local firstTags, secondTags = savedTags(first), savedTags(second)
 currentWorld = nil
 resetPayment()
 local unstable = {get = function() error("actor is unavailable during map travel") end}
-hooks[endPlay][1](unstable, unstable, parameter(0))
+hooks[endPlay][1](unstable, parameter(0))
 assert(not doPair(actor(112, 0, 0), actor(113, 1200, 1600), true))
 assert(availableCable(world, types.Electric) == nil and stock == 0)
 currentWorld = world
@@ -317,3 +331,142 @@ assert(not doPair(newSocket, cannotSave, true))
 assert(stock == 20 and newSocket.peer == nil)
 
 print("Paid build integration checks passed")
+
+-- Native automatic calls bypass RegisterHook. Simulate BeginPlay, timer
+-- searches, retries, save restoration and the native disconnect threshold.
+local native = require("bws_native")
+local function update(list)
+    for _, v in ipairs(list) do
+        assert(native.guard(v, 5000))
+        assert(v.Range + v.UnpairMargin == 5100)
+        if v.peer and v:GetDistanceTo(v.peer) > v.Range + v.UnpairMargin then
+            error("engine would break this link")
+        end
+        trackSocket(v)
+    end
+    scan(list)
+    for _, v in ipairs(list) do assert(v.Range == 1) end
+end
+restart()
+local savedA = actor(1, 0, 0, "Electric", firstTags)
+local savedB = actor(2, 4900, 0, "Electric", secondTags)
+local intruder = actor(89, 100, 0)
+stock = 50
+local prior = removeCalls
+markBuilt(intruder)
+update({savedA, intruder})
+assert(not savedA.peer and not intruder.peer)
+update({intruder, savedA, savedB})
+assert(savedA.peer == savedB and savedB.peer == savedA and not intruder.peer)
+update({savedA, savedB, intruder})
+assert(removeCalls == prior and receipt(savedA) == "BWS3:paired:2:20")
+endSocket(savedA, 0)
+assert(stock == 70 and receipt(savedB) == "BWS3:settled")
+endSocket(savedB, 0)
+assert(stock == 70)
+
+restart()
+local unpaidA, unpaidB = actor(61, 0, 0), actor(62, 4999, 0)
+local alternate = actor(63, 4900, 0)
+unpaidA.peer, unpaidB.peer = unpaidB, unpaidA
+markBuilt(alternate)
+update({unpaidA, unpaidB, alternate})
+assert(unpaidA.peer == unpaidB and unpaidB.peer == unpaidA and not alternate.peer)
+unpaidB.peer = nil
+update({unpaidA, unpaidB, alternate})
+assert(unpaidA.peer == unpaidB and not alternate.peer)
+unpaidA.savedPartner, unpaidA.peer = true, nil
+update({unpaidA, alternate})
+assert(not alternate.peer and removeCalls == prior)
+
+restart()
+local aa = actor(1, 0, 0, "Electric", firstTags)
+local ab = actor(2, 400, 0, "Electric", {"BalancedWirelessSockets:BWS3:paired:1:19"})
+update({aa, ab})
+assert(not aa.peer and not ab.peer and removeCalls == prior)
+restart()
+local x, y = actor(71, 0, 0), actor(72, 501, 0)
+update({x,y})
+assert(not x.peer)
+y.position.X = 500
+update({x,y})
+assert(x.peer == y and removeCalls == prior)
+restart()
+local near, far = actor(80, 0, 0), actor(81, 5001, 0)
+markBuilt(far)
+update({near,far})
+assert(not near.peer and removeCalls == prior)
+far.position.X = 5000
+far.invalidSurface = true
+update({near,far})
+assert(not near.peer and removeCalls == prior)
+far.invalidSurface = false
+stock = 49
+update({near,far})
+assert(not near.peer and removeCalls == prior)
+stock = 50
+far.fail = true
+update({near,far})
+assert(stock == 50 and not near.peer and removeCalls == prior+1)
+far.fail = nil
+update({near,far})
+update({near,far})
+assert(stock == 0 and near.peer == far and removeCalls == prior+2)
+assert(receipt(near) == "BWS3:paired:81:50")
+endSocket(far, 2)
+assert(stock == 0)
+update({near,far})
+endSocket(far, 0)
+assert(stock == 50)
+restart()
+local d1, d2 = actor(91, 0, 0, "Data"), actor(92, 5000, 0, "Data")
+frame.FabricationItemOrPattern = dataRecipe
+markBuilt(d1)
+update({d1,d2})
+assert(d1.peer == d2 and stock == 50 and removeCalls == prior+2)
+print("Native socket lifecycle checks passed")
+
+-- The site can be streamed later. Load and refund must still work before
+-- the construction hooks become available.
+local find = StaticFindObject
+local siteLoaded = false
+function StaticFindObject(path)
+    if path == site .. "AttachSpawnedActor" and not siteLoaded then return nil end
+    return find(path)
+end
+hooks, loadedActors = {}, {}
+local ready, report, _, observe, _, process = paidBuild.new(
+    function(value) return value and value.socketType end,
+    function(item) return recipeTypes[item] end, 5000, 500, log, function() return world:GetAddress() end)
+ready()
+assert(report() == "waiting for " .. site .. "AttachSpawnedActor" and hooks[endPlay])
+local left = actor(1, 0, 0, "Electric", firstTags)
+local right = actor(2, 4500, 0, "Electric", secondTags)
+observe(left)
+observe(right)
+process({left, right})
+assert(left.peer == right and stock == 50)
+endSocket(right,0)
+assert(stock == 70)
+siteLoaded = true
+ready()
+assert(hooks[place] and hooks[site .. "AttachSpawnedActor"])
+assert(not hooks[socket .. "CanPair"] and not hooks[socket .. "PairModule"] and not hooks[socket .. "CustomEvent"])
+print("Late fabricator checks passed")
+
+restart()
+local saved = actor(1, 0, 0, "Electric", firstTags)
+local partial = actor(2, 2000, 0)
+local new = actor(3, 2100, 0)
+frame.FabricationItemOrPattern = stockRecipe
+markBuilt(new)
+update({partial, new, saved})
+assert(not partial.peer and not new.peer and not saved.peer and stock == 70)
+restart()
+local alpha, beta = actor(20,0,0), actor(21,1000,0)
+local waiting, single, vacant = actor(22,0,0), actor(23,0,0), actor(24,0,0)
+alpha.peer, beta.peer, waiting.savedPartner, single.peer = beta, alpha, true, vacant
+local message = quote.audit({types.Electric}, function(a) return a and a.socketType end, world:GetAddress())
+assert(message == "Loaded sockets=5, reciprocal pairs=1, unresolved=1, one-way=1, free=1", message)
+assert(stock == 70 and alpha.peer == beta and beta.peer == alpha and not vacant.peer)
+print("Partner reservation and link audit checks passed")

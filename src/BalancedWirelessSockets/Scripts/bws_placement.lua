@@ -1,4 +1,5 @@
 local quote = require("bws_quote")
+local card = require("bws_card")
 local placement = {}
 
 local builderClass = "/Game/UI/Game/HUD/DynamicLayers/Elements/BP_Builder_DL.BP_Builder_DL_C"
@@ -83,7 +84,7 @@ function placement.findPlan(transform, surface, world, entry, socketType, range)
             if valid(world) and world:GetAddress() == worldAddress then
                 local actorDistance = quote.distance(position, socket:K2_GetActorLocation())
                 if actorDistance and actorDistance > 10 and actorDistance <= range and
-                    type(socket.Range) == "number" and actorDistance <= socket.Range and
+                    not socket:IsActorBeingDestroyed() and
                     isUnpaired(socket) and socket:IsValidSurfacePairing(surface) then
                     local endpoint = socket.VoyageModuleSocketView
                     if plan or not valid(endpoint) then
@@ -103,6 +104,7 @@ end
 
 function placement.new(socketType, socketItemType, range, log, availableCable, activeWorld)
     local registered, disabled = false, false
+    local show, hide, resetCard = card.new(log)
     local cached, colorUnavailable
     local originalColors = {}
 
@@ -136,37 +138,29 @@ function placement.new(socketType, socketItemType, range, log, availableCable, a
         end
     end
 
+    local function clear(label)
+        cached = nil
+        hide()
+        if valid(label) then paintShortage(label, false) end
+    end
+
     local function appendEstimate(widget)
         local label = widget.ItemNameBox
-        if not valid(label) then
-            cached = nil
-            return
-        end
+        if not valid(label) then return clear() end
         local component = widget["As BP Fabrication Placement Component"]
-        if not valid(component) then
-            cached = nil
-            paintShortage(label, false)
-            return
-        end
+        if not valid(component) then return clear(label) end
         local item = component.CurrentItem
         local entry = socketItemType(item)
         if not entry or not component.CanPlace or valid(component.SourceActor) then
-            cached = nil
-            paintShortage(label, false)
-            return
+            return clear(label)
         end
         local world, surface = component:GetWorld(), component.AttachToComponent
         if not valid(world) or world:GetAddress() ~= activeWorld() or not valid(surface) then
-            cached = nil
-            paintShortage(label, false)
-            return
+            return clear(label)
         end
 
         local clock = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-        if not valid(clock) then
-            paintShortage(label, false)
-            return
-        end
+        if not valid(clock) then return clear(label) end
         local now = clock:GetRealTimeSeconds(component)
         local transform = component:K2_GetComponentToWorld()
         local position = transform.Translation
@@ -177,10 +171,7 @@ function placement.new(socketType, socketItemType, range, log, availableCable, a
             cached.component == componentAddress and now >= cached.time then
             local elapsed = now - cached.time
             local moved = quote.distance(cached.position, position)
-            if elapsed < refreshInterval and (not moved or moved > maxPositionChange) then
-                return
-            end
-            if elapsed >= cacheDuration or not moved or moved > maxPositionChange then
+            if elapsed >= cacheDuration or (elapsed >= refreshInterval and (not moved or moved > maxPositionChange)) then
                 cached = nil
             end
         else
@@ -206,16 +197,25 @@ function placement.new(socketType, socketItemType, range, log, availableCable, a
                     if availableCable then
                         ok, stock = pcall(availableCable, world, entry)
                     end
-                    cached.shortage = ok and type(stock) == "number" and stock < cached.count
+                    if not ok or type(stock) ~= "number" then stock = nil end
+                    cached.shortage = stock ~= nil and stock < cached.count
                     local textLibrary = StaticFindObject("/Script/Engine.Default__KismetTextLibrary")
                     local name = cableDisplayName(entry, textLibrary)
                     local price = "≈ " .. displayCount(cached.count, textLibrary)
+                    cached.name, cached.price = name, price
+                    cached.stock = card.stock(stock, cached.count, function(n) return displayCount(n, textLibrary) end)
                     if cached.shortage then
                         price = displayCount(stock, textLibrary) .. " / " .. price
                     end
                     cached.line = name .. " " .. quantityStart .. price .. quantityEnd
                     cached.textTime = now
                 end
+                if show(widget, entry.cablePath, cached.textTime, cached.name, cached.price, cached.stock, cached.shortage) then
+                    paintShortage(label, false)
+                    return
+                end
+                -- Retain the tested text-only preview on older HUD layouts.
+                hide()
                 local labelText = original .. "\n" .. cached.line
                 if cached.labelText ~= labelText then
                     cached.labelText = labelText
@@ -226,7 +226,13 @@ function placement.new(socketType, socketItemType, range, log, availableCable, a
                 return
             end
         end
+        hide()
         paintShortage(label, false)
+    end
+
+    local function reset()
+        cached, originalColors = nil, {}
+        resetCard()
     end
 
     return function()
@@ -237,13 +243,14 @@ function placement.new(socketType, socketItemType, range, log, availableCable, a
             if not disabled and IsInGameThread() and activeWorld() then
                 local ok, reason = pcall(appendEstimate, context:get())
                 if not ok then
+                    pcall(hide)
                     disabled = true
                     log("Placement estimate unavailable: " .. tostring(reason))
                 end
             end
         end)
         registered = true
-    end
+    end, reset
 end
 
 return placement

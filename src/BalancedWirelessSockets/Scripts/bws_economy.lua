@@ -65,6 +65,11 @@ function economy.newLedger()
         return records[socket] ~= nil
     end
 
+    function ledger:amount(socket)
+        local record = records[socket]
+        return record and record.paid
+    end
+
     function ledger:partner(socket)
         local record = records[socket]
         if record and record.state == "paired" then

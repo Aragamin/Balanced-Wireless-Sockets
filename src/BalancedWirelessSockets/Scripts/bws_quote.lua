@@ -105,8 +105,11 @@ local function socketStatus(socket, entry, worldAddress, socketType)
             pairStatus = "partner has no reciprocal reference"
         end
     end
-    return ("Socket status: Range=%s, class default Range=%s, %s. Socket: %s"):format(
-        tostring(socket.Range), defaultRange, pairStatus, socket:GetFullName())
+    if not valid(partner) and quote.hasPartnerReference(socket) then
+        pairStatus = "saved partner not loaded"
+    end
+    return ("Socket status: build range=%s cm, disconnect beyond %s cm, %s. Socket: %s"):format(
+        defaultRange, tostring(socket.Range + socket.UnpairMargin), pairStatus, socket:GetFullName())
 end
 
 local function ordinaryCableQuote(pawn, worldAddress, types)
@@ -140,6 +143,34 @@ local function ordinaryCableQuote(pawn, worldAddress, types)
         nearest:GetFullName())
 end
 
+-- An explicit, read-only survey. Never infer a broken link from a soft
+-- reference whose component is still streamed out.
+function quote.audit(types, socketType, worldAddress)
+    local links, total, waiting, free, paired, oneWay = {}, 0, 0, 0, 0, 0
+    for _, entry in ipairs(types) do
+        for _, actor in ipairs(FindAllOf(entry.className) or {}) do
+            if socketType(actor) == entry and inWorld(actor, worldAddress) and not actor:IsActorBeingDestroyed() then
+                total = total + 1
+                if quote.hasPartnerReference(actor) == false then
+                    free = free + 1
+                else
+                    local peer = quote.linkedSocket(actor)
+                    if socketType(peer) == entry and inWorld(peer, worldAddress) then
+                        links[actor:GetAddress()] = peer:GetAddress()
+                    else
+                        waiting = waiting + 1
+                    end
+                end
+            end
+        end
+    end
+    for a, b in pairs(links) do
+        if a ~= b and links[b] == a then paired = paired + 1 else oneWay = oneWay + 1 end
+    end
+    return ("Loaded sockets=%d, reciprocal pairs=%d, unresolved=%d, one-way=%d, free=%d"):format(
+        total, paired // 2, waiting, oneWay, free)
+end
+
 function quote.register(types, socketType, log)
     local paidTypes = {}
     for _, entry in ipairs(types) do
@@ -150,8 +181,8 @@ function quote.register(types, socketType, log)
     RegisterConsoleCommandHandler("bws_quote", function(_, parameters, output)
         local message
         local mode = parameters[1]
-        if #parameters > 1 or (mode and mode ~= "cable" and mode ~= "status") then
-            message = "Usage: bws_quote [status|cable]"
+        if #parameters > 1 or (mode and mode ~= "cable" and mode ~= "status" and mode ~= "links") then
+            message = "Usage: bws_quote [status|cable|links]"
         elseif not IsInGameThread() then
             message = "Run bws_quote from the in-game console."
         else
@@ -163,6 +194,7 @@ function quote.register(types, socketType, log)
                     return "Load the test world first."
                 end
                 local worldAddress = world:GetAddress()
+                if mode == "links" then return quote.audit(types, socketType, worldAddress) end
                 if mode == "cable" then
                     return ordinaryCableQuote(pawn, worldAddress, paidTypes)
                 end

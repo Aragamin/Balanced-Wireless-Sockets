@@ -9,7 +9,7 @@ local function socket(kind, range, default, actorWorld)
     local asset = classPrefix .. kind
     local classPath = asset .. "." .. name
     local path = asset .. ".Default__" .. name
-    local value = {Range = range, IsValid = function() return true end}
+    local value = {Range = range, UnpairMargin = 100, IsValid = function() return true end}
     function value:GetClass()
         return {IsValid = function() return true end, GetFullName = function() return "BlueprintGeneratedClass " .. classPath end}
     end
@@ -42,6 +42,10 @@ function ExecuteInGameThread(callback, method)
     assert(method == EGameThreadMethod.EngineTick)
     callbacks[#callbacks + 1] = callback
 end
+local restoreRange, timer
+function RegisterBeginPlayPreHook(callback) restoreRange = callback end
+function RegisterEndPlayPreHook() end
+function ExecuteInGameThreadWithDelay(ms, cb) assert(ms == 1000) timer = cb end
 function NotifyOnNewObject(path, callback) notifications[path] = callback end
 function RegisterLoadMapPostHook(callback) afterMapLoad = callback end
 function RegisterLoadMapPreHook(callback) beforeMapLoad = callback end
@@ -79,16 +83,16 @@ assert(paymentStatus("bws_payment", {}, {Log = function(_, line)
 end}))
 for _, kind in ipairs(types) do
     local class = sockets["BP_WallSocket_" .. kind .. "_C"]
-    assert(class[1].Range == 5000 and class[2].Range == 5000)
+    assert(class[1].Range == 1 and class[1].UnpairMargin == 5099 and class[2].Range == 5000)
     current = class[1]
     local status
     assert(handler("bws_quote status", {"status"}, {Log = function(_, line) status = line end}))
-    assert(status:find("Range=5000, class default Range=5000", 1, true))
+    assert(status:find("build range=5000 cm, disconnect beyond 5100 cm", 1, true))
     assert(status:find("Socket_" .. kind, 1, true))
 end
 assert(unknown.Range == 700 and foreignSocket.Range == 500)
 assert(not hooks[classPrefix .. "Electric.BP_WallSocket_Electric_C:ReceiveBeginPlay"])
-local restoreRange = hooks[classPrefix .. "Electric.BP_WallSocket_Electric_C:OnPersistentActorPostLoad"]
+assert(not hooks[classPrefix .. "Electric.BP_WallSocket_Electric_C:OnPersistentActorPostLoad"])
 assert(restoreRange)
 local lateGas, gasPath, gasClass = socket("Gas", 500, true)
 defaults[gasPath] = lateGas
@@ -112,11 +116,11 @@ for _, kind in ipairs(types) do
     end}
     restored.PairedModule = previousLink
     restoreRange({get = function() return restored end})
-    assert(restored.Range == 5000 and restored.PairedModule == previousLink)
+    assert(restored.Range + restored.UnpairMargin == 5100 and restored.PairedModule == previousLink)
     partnerPath = "None"
     restored.Range = 500
     restoreRange({get = function() return restored end})
-    assert(restored.Range == 500)
+    assert(restored.Range == 1 and restored.Range + restored.UnpairMargin == 5100)
 end
 pawnReady = false
 afterMapLoad()
@@ -126,7 +130,7 @@ assert(lateGas.Range == 500 and lateInstance.Range == 500)
 pawnReady = true
 notifications["/Script/Voyage.VoyageCharacter"](constructing)
 flush()
-assert(lateGas.Range == 5000 and lateInstance.Range == 5000 and foreignSocket.Range == 500)
+assert(lateGas.Range == 5000 and lateInstance.Range == 1 and foreignSocket.Range == 500)
 
 local quote = require("bws_quote")
 local gasSocket = sockets.BP_WallSocket_Gas_C[1]
@@ -278,3 +282,41 @@ cursor.CanPlace = false
 tick()
 assert(label.ColorAndOpacity.ColorUseRule == 2)
 print("Range and console checks passed")
+
+-- Exercise the real preview search. The CDO supplies the build distance
+-- even though the actor's own autonomous search radius is restricted.
+package.loaded.bws_placement = nil
+local plan = require("bws_placement").findPlan
+local mathLibrary = previewObject({})
+function mathLibrary:TransformLocation(transform, localPoint)
+    return {X = transform.Translation.X, Y = 0, Z = localPoint.Z}
+end
+function StaticFindObject(path)
+    if path == "/Script/Engine.Default__KismetMathLibrary" then return mathLibrary end
+end
+local free, allowed = true, true
+local candidate = socket("Electric", 1)
+candidate.PairedModule = {
+    GetWeakPtr = function() return {Get = function() end} end,
+    GetObjectID = function() return {GetAssetPathName = function() return display(free and "None" or "World") end} end,
+}
+function candidate:IsValidSurfacePairing(primitive) assert(primitive == surface) return allowed end
+function candidate:K2_GetActorLocation() return {X = 0, Y = 0, Z = 0} end
+candidate.VoyageModuleSocketView = previewObject({
+    K2_GetComponentLocation = function() return {X = 0, Y = 0, Z = 12} end,
+})
+local options = {candidate}
+function FindAllOf() return options end
+local function estimateAt(x)
+    return plan({Translation = {X=x,Y=0,Z=0}},surface,world,electric,function() return electric end,5000)
+end
+assert(estimateAt(2001).count == 21 and estimateAt(5000).count == 50)
+assert(not estimateAt(5001))
+free = false
+assert(not estimateAt(300))
+free, allowed = true, false
+assert(not estimateAt(300))
+allowed = true
+options[2] = candidate
+assert(not estimateAt(300))
+print("Native build preview checks passed")
