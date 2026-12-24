@@ -2,7 +2,8 @@ local classPrefix = "/Game/Blueprints/Modules/Utility/Wireless/BP_WallSocket_"
 local sockets, defaults, notifications, hooks, callbacks = {}, {}, {}, {}, {}
 local world = {IsValid = function() return true end, GetAddress = function() return 1 end}
 local types = {"Electric", "Water", "Gas", "Fuel", "Data"}
-local current, handler, paymentStatus, beforeMapLoad, afterMapLoad
+local _, diagnostic = ...
+local current, handler, paymentStatus, beforeMapLoad, afterMapLoad, rescan
 local pawnReady = true
 local function socket(kind, range, default, actorWorld)
     local name = "BP_WallSocket_" .. kind .. "_C"
@@ -42,10 +43,10 @@ function ExecuteInGameThread(callback, method)
     assert(method == EGameThreadMethod.EngineTick)
     callbacks[#callbacks + 1] = callback
 end
-local restoreRange, timer
+local restoreRange, timer, delay
 function RegisterBeginPlayPreHook(callback) restoreRange = callback end
 function RegisterEndPlayPreHook() end
-function ExecuteInGameThreadWithDelay(ms, cb) assert(ms == 1000) timer = cb end
+function ExecuteInGameThreadWithDelay(ms, cb) delay, timer = ms, cb end
 function NotifyOnNewObject(path, callback) notifications[path] = callback end
 function RegisterLoadMapPostHook(callback) afterMapLoad = callback end
 function RegisterLoadMapPreHook(callback) beforeMapLoad = callback end
@@ -59,6 +60,7 @@ function StaticFindObject(path)
 end
 function FindAllOf(class) return sockets[class] end
 function RegisterConsoleCommandHandler(name, callback)
+    if name == "bws_rescan" then rescan = callback end
     if name == "bws_quote" then handler = callback end
     if name == "bws_payment" then paymentStatus = callback end
 end
@@ -69,6 +71,7 @@ function FindFirstOf(class)
         K2_GetActorLocation = function() return {X = 0, Y = 0, Z = 0} end,
     } or nil
     return {IsValid = function() return true end, IsLocalController = function() return true end,
+        GetFullName = function() return "VoyagePlayerController /Game/World:PersistentLevel.Controller" end,
         GetWorld = function() return world end, Pawn = pawn}
 end
 
@@ -78,17 +81,24 @@ end
 
 require("main")
 flush()
-assert(paymentStatus("bws_payment", {}, {Log = function(_, line)
-    assert(line:find("waiting for", 1, true))
-end}))
+assert(rescan)
+if diagnostic then
+    assert(paymentStatus("bws_payment", {}, {Log = function(_, line)
+        assert(line:find("waiting for", 1, true))
+    end}))
+else
+    assert(not handler and not paymentStatus)
+end
 for _, kind in ipairs(types) do
     local class = sockets["BP_WallSocket_" .. kind .. "_C"]
-    assert(class[1].Range == 1 and class[1].UnpairMargin == 5099 and class[2].Range == 5000)
-    current = class[1]
-    local status
-    assert(handler("bws_quote status", {"status"}, {Log = function(_, line) status = line end}))
-    assert(status:find("build range=5000 cm, disconnect beyond 5100 cm", 1, true))
-    assert(status:find("Socket_" .. kind, 1, true))
+    assert(class[1].Range == 1 and class[1].UnpairMargin == 10099 and class[2].Range == 10000)
+    if diagnostic then
+        current = class[1]
+        local status
+        assert(handler("bws_quote status", {"status"}, {Log = function(_, line) status = line end}))
+        assert(status:find("build range=10000 cm, disconnect beyond 10100 cm", 1, true))
+        assert(status:find("Socket_" .. kind, 1, true))
+    end
 end
 assert(unknown.Range == 700 and foreignSocket.Range == 500)
 assert(not hooks[classPrefix .. "Electric.BP_WallSocket_Electric_C:ReceiveBeginPlay"])
@@ -116,11 +126,11 @@ for _, kind in ipairs(types) do
     end}
     restored.PairedModule = previousLink
     restoreRange({get = function() return restored end})
-    assert(restored.Range + restored.UnpairMargin == 5100 and restored.PairedModule == previousLink)
+    assert(restored.Range + restored.UnpairMargin == 10100 and restored.PairedModule == previousLink)
     partnerPath = "None"
     restored.Range = 500
     restoreRange({get = function() return restored end})
-    assert(restored.Range == 1 and restored.Range + restored.UnpairMargin == 5100)
+    assert(restored.Range == 1 and restored.Range + restored.UnpairMargin == 10100)
 end
 pawnReady = false
 afterMapLoad()
@@ -130,41 +140,61 @@ assert(lateGas.Range == 500 and lateInstance.Range == 500)
 pawnReady = true
 notifications["/Script/Voyage.VoyageCharacter"](constructing)
 flush()
-assert(lateGas.Range == 5000 and lateInstance.Range == 1 and foreignSocket.Range == 500)
+assert(lateGas.Range == 10000 and lateInstance.Range == 1 and foreignSocket.Range == 500)
 
-local quote = require("bws_quote")
-local gasSocket = sockets.BP_WallSocket_Gas_C[1]
-local otherGas = socket("Gas", 5000)
-local waterSocket = sockets.BP_WallSocket_Water_C[1]
-local function portAt(x)
-    return {IsValid = function() return true end,
-        K2_GetComponentLocation = function() return {X = x, Y = 0, Z = 0} end}
+-- Only bounded retries may remain once the world has settled.
+local previousFind, previousAll = StaticFindObject, FindAllOf
+local searches = 0
+defaults["/Game/World:PersistentLevel.Controller"] = FindFirstOf("VoyagePlayerController")
+for _,kind in ipairs(types) do
+    defaults["/Game/World:PersistentLevel.Socket_" .. kind] = sockets["BP_WallSocket_" .. kind .. "_C"][1]
 end
-gasSocket.peer, otherGas.peer = otherGas, gasSocket
-gasSocket.VoyageModuleSocketView, otherGas.VoyageModuleSocketView = portAt(0), portAt(1200)
-quote.linkedSocket = function(endpoint) return endpoint.peer end
-current = gasSocket
-local quoted
-assert(handler("bws_quote", {}, {Log = function(_, line) quoted = line end}))
-assert(quoted:find("12 gas cable item(s)", 1, true))
-gasSocket.peer = waterSocket
-assert(handler("bws_quote", {}, {Log = function(_, line) quoted = line end}))
-assert(quoted:find("No loaded gas partner", 1, true))
+function FindAllOf(name) searches = searches + 1; return previousAll(name) end
+for i=1,2 do
+    local retry = timer
+    assert(delay == 1000 and retry)
+    timer = nil
+    retry()
+    flush()
+end
+assert(searches == 0 and not timer)
+StaticFindObject, FindAllOf = previousFind, previousAll
 
-local fuelCable = {
-    IsValid = function() return true end,
-    GetWorld = function() return world end,
-    GetClass = function() return {IsValid = function() return true end, GetFullName = function()
-        return "BlueprintGeneratedClass /Game/Blueprints/Cables/BP_ModuleCable_Petrol.BP_ModuleCable_Petrol_C"
-    end} end,
-    IsConnected = function() return true end,
-    GetCableLength = function() return 900 end,
-    GetFullName = function() return "Test fuel cable" end,
-    CachedSocketA = portAt(0), CachedSocketB = portAt(900), ItemsConsumed = 9,
-}
-sockets.BP_ModuleCable_Petrol_C = {fuelCable}
-assert(handler("bws_quote cable", {"cable"}, {Log = function(_, line) quoted = line end}))
-assert(quoted:find("ItemsConsumed=9", 1, true) and quoted:find("Test fuel cable", 1, true))
+if diagnostic then
+    local quote = require("bws_quote")
+    local gasSocket = sockets.BP_WallSocket_Gas_C[1]
+    local otherGas = socket("Gas", 5000)
+    local waterSocket = sockets.BP_WallSocket_Water_C[1]
+    local function portAt(x)
+        return {IsValid = function() return true end,
+            K2_GetComponentLocation = function() return {X = x, Y = 0, Z = 0} end}
+    end
+    gasSocket.peer, otherGas.peer = otherGas, gasSocket
+    gasSocket.VoyageModuleSocketView, otherGas.VoyageModuleSocketView = portAt(0), portAt(1200)
+    quote.linkedSocket = function(endpoint) return endpoint.peer end
+    current = gasSocket
+    local quoted
+    assert(handler("bws_quote", {}, {Log = function(_, line) quoted = line end}))
+    assert(quoted:find("12 gas cable item(s)", 1, true))
+    gasSocket.peer = waterSocket
+    assert(handler("bws_quote", {}, {Log = function(_, line) quoted = line end}))
+    assert(quoted:find("No loaded gas partner", 1, true))
+
+    local fuelCable = {
+        IsValid = function() return true end,
+        GetWorld = function() return world end,
+        GetClass = function() return {IsValid = function() return true end, GetFullName = function()
+            return "BlueprintGeneratedClass /Game/Blueprints/Cables/BP_ModuleCable_Petrol.BP_ModuleCable_Petrol_C"
+        end} end,
+        IsConnected = function() return true end,
+        GetCableLength = function() return 900 end,
+        GetFullName = function() return "Test fuel cable" end,
+        CachedSocketA = portAt(0), CachedSocketB = portAt(900), ItemsConsumed = 9,
+    }
+    sockets.BP_ModuleCable_Petrol_C = {fuelCable}
+    assert(handler("bws_quote cable", {"cable"}, {Log = function(_, line) quoted = line end}))
+    assert(quoted:find("ItemsConsumed=9", 1, true) and quoted:find("Test fuel cable", 1, true))
+end
 
 local placement = require("bws_placement")
 local now, available, price, previewHook = 0, 10, 12, nil
@@ -283,8 +313,7 @@ tick()
 assert(label.ColorAndOpacity.ColorUseRule == 2)
 print("Range and console checks passed")
 
--- Exercise the real preview search. The CDO supplies the build distance
--- even though the actor's own autonomous search radius is restricted.
+-- The configured limit remains independent of the native preview search radius.
 package.loaded.bws_placement = nil
 local plan = require("bws_placement").findPlan
 local mathLibrary = previewObject({})
@@ -310,6 +339,8 @@ function FindAllOf() return options end
 local function estimateAt(x)
     return plan({Translation = {X=x,Y=0,Z=0}},surface,world,electric,function() return electric end,5000)
 end
+electric.defaultPath = "electric class default"
+assert(not estimateAt(500).lineTarget and estimateAt(501).lineTarget.X == 0)
 assert(estimateAt(2001).count == 21 and estimateAt(5000).count == 50)
 assert(not estimateAt(5001))
 free = false
@@ -318,5 +349,34 @@ free, allowed = true, false
 assert(not estimateAt(300))
 allowed = true
 options[2] = candidate
-assert(not estimateAt(300))
+assert(not estimateAt(300) and not estimateAt(2001))
 print("Native build preview checks passed")
+
+local mathLookups, globalQueries, reads = 0, 0, 0
+function StaticFindObject(path)
+    if path == "free" then return candidate end
+    if path == "/Script/Engine.Default__KismetMathLibrary" then
+        mathLookups = mathLookups+1
+        return mathLibrary
+    end
+end
+function FindAllOf()
+    globalQueries = globalQueries+1
+    return options
+end
+function candidate.VoyageModuleSocketView:K2_GetComponentLocation()
+    reads = reads+1
+    return {X=0,Y=0,Z=12}
+end
+local function cachedPlan(paths)
+    return plan({Translation={X=2001,Y=0,Z=0}},surface,world,electric,
+        function(value) return value and electric end,5000,paths)
+end
+assert(not cachedPlan({}) and not cachedPlan({"missing"}))
+assert(mathLookups==0 and globalQueries==0)
+assert(cachedPlan({"free"}).count==21 and globalQueries==0)
+assert(not cachedPlan(nil) and globalQueries==1) -- second option arrived since the HUD snapshot
+assert(reads==1 and mathLookups==1)
+free=false
+assert(not cachedPlan({"free"}) and reads==1)
+print("HUD path lookup and independent confirmation checks passed")

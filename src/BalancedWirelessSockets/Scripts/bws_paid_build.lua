@@ -112,7 +112,17 @@ local function giveCable(inventory, item, count)
     return math.max(0, math.min(count, inventory:GetNumItems(item) - before))
 end
 
-function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, activeWorld)
+function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, activeWorld, changed, localController, lifecycleType)
+    lifecycleType = lifecycleType or socketType
+    local getRange = type(range) == "function" and range or function() return range end
+    -- Receipts measure the two ports. Actor origins may differ by up to
+    -- twice the 12 cm port offset. Only a matching receipt can use this.
+    local function restoredRange(paid)
+        local current = getRange()
+        if not paid or paid * 100 <= current then return current end
+        return math.max(current, math.min(50000, paid * 100 + 24))
+    end
+    localController = localController or function() return FindFirstOf("VoyagePlayerController") end
     local ledger = economy.newLedger()
     local fresh, read, attempts, paidActors = {}, {}, {}, {}
     local registered, lifecycle = false, false
@@ -133,8 +143,8 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
         end
     end
 
-    local function restore(actor, savedPayload)
-        local entry = socketType(actor)
+    local function restore(actor, savedPayload, entry)
+        entry = entry or socketType(actor)
         if not entry or not entry.cablePath then
             return nil
         end
@@ -171,6 +181,11 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
                 restore(actor, payload)
             end
         end
+        local receipt = paidActors[actor:GetAddress()]
+        if receipt and ledger:partner(receipt.id) then
+            local limit = restoredRange(ledger:amount(receipt.id))
+            if limit > getRange() then native.guard(actor, limit) end
+        end
     end
 
     local function inActiveWorld(object)
@@ -191,19 +206,22 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
 
     local function checkPlacement(context, item, transform, surface)
         local entry = socketItemType(item:get())
-        if not entry or not entry.cablePath then
-            return
-        end
+        if not entry then return end
         local cursor = context:get()
-        if not inActiveWorld(cursor) or valid(cursor.SourceActor) then
+        if not inActiveWorld(cursor) then return end
+        if valid(cursor.SourceActor) then
+            -- Existing actor moved through the build tool. Recheck after
+            -- PlaceItem returns, without marking the socket as newly built.
+            if changed then changed(entry, "move") end
             return
         end
+        if not entry.cablePath then return end
         local world = cursor:GetWorld()
-        local plan = placement.findPlan(transform:get(), surface:get(), world, entry, socketType, range)
+        local plan = placement.findPlan(transform:get(), surface:get(), world, entry, socketType, getRange())
         if not plan or not plan.count or plan.count < 1 then
             return
         end
-        local inventory = inventoryFor(FindFirstOf("VoyagePlayerController"), world)
+        local inventory = inventoryFor(localController(), world)
         local cable = StaticFindObject(entry.cablePath)
         if valid(inventory) and (not valid(cable) or inventory:GetNumItems(cable) < plan.count) then
             -- The native implementation exits before the factory call when Item is null.
@@ -227,6 +245,7 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
             local payload, indices = readReceipt(actor)
             if not indices or (payload and payload ~= clearedReceipt) then return end
             fresh[actor:GetAddress()] = {id = socketId(actor), name = actor:GetFullName()}
+            if changed then changed(entry, "built") end
         end
     end
 
@@ -235,7 +254,7 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
         if not entry or not inActiveWorld(actor) or not native.free(actor) then return end
         local id, readable
         if entry.cablePath then
-            id, readable = restore(actor)
+            id, readable = restore(actor, nil, entry)
             if not readable then return end
         else
             id = socketId(actor)
@@ -247,8 +266,9 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
         if marker and id then marker.id = id end
         local partner = id and ledger:partner(id)
         if id and ledger:hasRecord(id) and not partner then return end
-        return {id = id, partner = partner, paid = partner and ledger:amount(id),
-            fresh = marker ~= nil, limit = range, standard = vanillaRange}
+        local paid = partner and ledger:amount(id)
+        return {id = id, partner = partner, paid = paid,
+            fresh = marker ~= nil, limit = restoredRange(paid), standard = vanillaRange}
     end
 
     local function debit(first, second, entry, firstId, secondId)
@@ -264,7 +284,7 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
         end
         local length = quote.distance(firstPort:K2_GetComponentLocation(), secondPort:K2_GetComponentLocation())
         local count = economy.cableCount(length)
-        local inventory = inventoryFor(FindFirstOf("VoyagePlayerController"), world)
+        local inventory = inventoryFor(localController(), world)
         local cable = StaticFindObject(entry.cablePath)
         if not count or count < 1 or not valid(inventory) or not valid(cable) then
             return
@@ -334,40 +354,55 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
         if recovering and (a.partner ~= b.id or b.partner ~= a.id or a.paid ~= b.paid) then return false end
         if not registered and not recovering then return false end
         local building = a.fresh or b.fresh
-        local limit = (recovering or building) and range or vanillaRange
-        if not native.canPair(first, second, limit) then return false end
+        local limit = (recovering or building) and a.limit or vanillaRange
         local tx
         if entry.cablePath and building and not recovering then
+            -- Only a debit needs a separate preflight. The normal connection
+            -- path validates both sockets immediately before PairModule.
+            if not native.canPair(first, second, limit) then return false end
             tx = debit(first, second, entry, a.id, b.id)
             if not tx then return false, true end
         end
-        local ok, result = pcall(native.connect, first, second, limit)
+        local ok, result, attempted = pcall(native.connect, first, second, limit)
         local success = ok and result == true
         if tx then finishPair(first, second, tx, success) end
         if not ok then log("Native pairing failed: " .. tostring(result)) end
         if success then
             fresh[first:GetAddress()], fresh[second:GetAddress()] = nil, nil
+            -- The menu can change while a free endpoint is already loaded.
+            if valid(first) then native.guard(first, a.limit, true) end
+            if valid(second) then native.guard(second, a.limit, true) end
             if recovering then log("Restored paid pair " .. a.id .. " / " .. b.id .. " without debit") end
         end
-        return success, true
+        return success, tx ~= nil or not ok or attempted
+    end
+
+    -- trackSocket has already restored receipts from loaded actors.
+    -- This bound can reject distant candidates, never authorize a connection.
+    local function searchRadius(actor)
+        local address = actor:GetAddress()
+        local receipt = paidActors[address]
+        if receipt then return restoredRange(ledger:amount(receipt.id)) end
+        return fresh[address] and getRange() or vanillaRange
     end
 
     local function scan(actors)
-        if lifecycle and activeWorld() then native.scan(actors, state, connect) end
+        if lifecycle and activeWorld() then return native.scan(actors, state, connect, searchRadius) end
     end
 
     local function onSocketEndPlay(context, reason)
         local actor = context:get()
         if not actor then return end
         local address = actor:GetAddress()
-        if not paidActors[address] and not fresh[address] and not socketType(actor) then return end
+        local entry = paidActors[address] and paidActors[address].type or lifecycleType(actor)
+        if not entry and not fresh[address] then return end
+        if changed and entry then changed(entry, "end") end
         local kind = type(reason)
         local ended = kind == "number" and reason or reason:get()
         if type(ended) ~= "number" then return end
         ended = ended & 255 -- UE4SS wraps the one-byte EEndPlayReason as IntProperty
         local receipt = paidActors[address]
         if not receipt and ended == destroyedReason and valid(actor) then
-            local entry = socketType(actor)
             if entry and entry.cablePath and inActiveWorld(actor) then
                 trackSocket(actor)
                 receipt = paidActors[address]
@@ -378,10 +413,9 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
             return
         end
 
-        local controller = FindFirstOf("VoyagePlayerController")
+        local controller = localController()
         local world = valid(controller) and controller:GetWorld()
         local inventory = valid(world or nil) and world:GetAddress() == receipt.world and inventoryFor(controller, world)
-        local entry = receipt.type
         local cable = StaticFindObject(entry.cablePath)
         if not valid(inventory or nil) or not valid(cable) then
             log(entry.kind .. " socket refund could not resolve the local player inventory")
@@ -390,15 +424,24 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
         local partnerId = ledger:partner(receipt.id)
         local partner
         if partnerId then
-            for _, candidate in ipairs(FindAllOf(entry.className) or {}) do
-                if socketType(candidate) == entry and inActiveWorld(candidate) and
-                    not candidate:IsActorBeingDestroyed() and socketId(candidate) == partnerId then
-                    local _, readable = restore(candidate)
-                    if readable then
-                        partner = candidate
-                    end
-                    break
+            local function matches(candidate)
+                return socketType(candidate) == entry and inActiveWorld(candidate) and
+                    not candidate:IsActorBeingDestroyed() and persistentId(socketComponent(candidate)) == partnerId
+            end
+            -- Unreal can clear the link before EndPlay. Use it when present,
+            -- but confirm the stored partner id even on the direct path.
+            if valid(actor) then
+                local ok, peer = pcall(quote.linkedSocket, actor)
+                if ok and peer and matches(peer) then partner = peer end
+            end
+            if not partner then
+                for _, candidate in ipairs(FindAllOf(entry.className) or {}) do
+                    if matches(candidate) then partner = candidate; break end
                 end
+            end
+            if partner then
+                local _, readable = restore(partner, nil, entry)
+                if not readable then partner = nil end
             end
             if not partner then
                 log(entry.kind .. " socket refund could not update the unloaded partner receipt")
@@ -439,9 +482,7 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
     end
 
     local function register()
-        if registered then
-            return
-        end
+        if registered then return true end
         local required = {
             inventoryClass .. "GetNumItems", inventoryClass .. "RemoveItem",
             inventoryClass .. "AddItem", native.class .. ":CanPair",
@@ -496,12 +537,13 @@ function paidBuild.new(socketType, socketItemType, range, vanillaRange, log, act
         registered = true
         status = "active for electric, gas, water and fuel sockets"
         log("Paid construction status: " .. status)
+        return true
     end
 
-    local function availableCable(world, entry)
+    local function availableCable(world, entry, cable)
         if registered and valid(world) and world:GetAddress() == activeWorld() then
-            local inventory = inventoryFor(FindFirstOf("VoyagePlayerController"), world)
-            local cable = StaticFindObject(entry.cablePath)
+            local inventory = inventoryFor(localController(), world)
+            cable = cable or StaticFindObject(entry.cablePath)
             if valid(inventory) then
                 return valid(cable) and inventory:GetNumItems(cable) or 0
             end

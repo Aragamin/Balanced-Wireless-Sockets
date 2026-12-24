@@ -38,6 +38,7 @@ function FName(name, mode)
     assert(mode == EFindName.FNAME_Add)
     return {ToString = function() return name:lower() end}
 end
+local buildRange = 5000
 local function actor(id, x, z, kind, savedTags)
     local value = object(tostring(id))
     value.socketType = types[kind or "Electric"]
@@ -46,6 +47,7 @@ local function actor(id, x, z, kind, savedTags)
     function value:GetComponentByClass() return component end
     function value:GetWorld() return world end
     function value:IsActorBeingDestroyed() return false end
+    function value:K2_GetActorLocation() return self.position end
     function value:GetDistanceTo(other) return quote.distance(self.position, other.position) end
     value.position = {X = x, Y = 0, Z = z}
     value.VoyageModuleSocketView = object("Socket view")
@@ -58,7 +60,7 @@ local function actor(id, x, z, kind, savedTags)
     value.SocketMesh, value.SocketView = object("Mesh"), value.VoyageModuleSocketView
     value.Range, value.UnpairMargin = 1, 5099
     function value:CanPair(other)
-        assert(self.Range == 5000 or self.Range == 500)
+        assert(self.Range == buildRange or self.Range == 500 or self.Range == self.expectedRestore)
         return not self.peer and not other.peer and not self.invalidSurface and self:GetDistanceTo(other) <= self.Range
     end
     function value:PairModule(other)
@@ -141,12 +143,14 @@ local first, second = actor(1, 0, 0), actor(2, 1200, 1600)
 local quoted = 20
 placement.findPlan = function() return {partner = first, count = quoted} end
 local availableCable, trackSocket, resetPayment, scan, connect
+local events = {}
 local function startMod()
     hooks = {}
     local register, status, available, track, reset, sweep, pair = paidBuild.new(
         function(value) return value and value.socketType end,
-        function(item) return recipeTypes[item] end, 5000, 500, log,
-        function() return currentWorld and currentWorld:GetAddress() end)
+        function(item) return recipeTypes[item] end, function() return buildRange end, 500, log,
+        function() return currentWorld and currentWorld:GetAddress() end,
+        function(entry,reason) events[reason]=entry end)
     register()
     assert(status() == "active for electric, gas, water and fuel sockets")
     availableCable, trackSocket, resetPayment, scan, connect = available, track, reset, sweep, pair
@@ -208,15 +212,18 @@ local old = actor(101, 0, 0)
 assert(not doPair(old, actor(102, 1200, 1600), true))
 assert(doPair(old, actor(103, 300, 400), true))
 endSocket(old, 0)
+assert(events["end"]==types.Electric)
 assert(stock == 19)
 assert(removeCalls == 0)
 assert(placedItem() == nil and stock == 19)
 cursor.SourceActor = first
 assert(placedItem() == stockRecipe)
+assert(events.move==types.Electric)
 cursor.SourceActor = nil
 stock = 20
 assert(placedItem() == stockRecipe and stock == 20)
 markBuilt(second)
+assert(events.built==types.Electric)
 stock = 19
 assert(not doPair(second, first, false) and removeCalls == 0)
 stock, removeLimit = 20, 7
@@ -462,11 +469,103 @@ frame.FabricationItemOrPattern = stockRecipe
 markBuilt(new)
 update({partial, new, saved})
 assert(not partial.peer and not new.peer and not saved.peer and stock == 70)
+saved.position.X = -9000
+update({partial, new, saved})
+assert(not partial.peer and not new.peer and not saved.peer and stock == 70)
+restart()
+local oldA, oldB = actor(700,0,0), actor(701,502,0)
+local lookups = 0
+local get = oldA.GetComponentByClass
+function oldA:GetComponentByClass(...)
+    lookups = lookups + 1
+    return get(self,...)
+end
+update({oldA, oldB})
+assert(lookups==0 and not oldA.peer)
+markBuilt(oldB)
+update({oldA, oldB})
+assert(lookups>0 and oldA.peer==oldB and stock==64)
+endSocket(oldB,0)
+assert(stock==70)
 restart()
 local alpha, beta = actor(20,0,0), actor(21,1000,0)
 local waiting, single, vacant = actor(22,0,0), actor(23,0,0), actor(24,0,0)
 alpha.peer, beta.peer, waiting.savedPartner, single.peer = beta, alpha, true, vacant
-local message = quote.audit({types.Electric}, function(a) return a and a.socketType end, world:GetAddress())
-assert(message == "Loaded sockets=5, reciprocal pairs=1, unresolved=1, one-way=1, free=1", message)
+local freeSlots = native.scan({alpha,beta,waiting,single,vacant}, function() error("no viable pair") end,
+    function() error("no fresh partner") end, function() return 500 end)
+assert(freeSlots[5])
+for i=1,4 do assert(not freeSlots[i]) end
 assert(stock == 70 and alpha.peer == beta and beta.peer == alpha and not vacant.peer)
-print("Partner reservation and link audit checks passed")
+print("Partner reservation and free socket checks passed")
+
+-- Price comes from both ports once, even if a later dismantle happens at
+-- another distance. A live, verified link requires no class enumeration.
+restart()
+local payer, mate = actor(811,0,0), actor(812,2050,0)
+local portReads, enumerations = 0, 0
+for _, endpoint in ipairs({payer, mate}) do
+    function endpoint.VoyageModuleSocketView:K2_GetComponentLocation()
+        portReads = portReads + 1
+        return endpoint.position
+    end
+end
+local findAll = FindAllOf
+function FindAllOf(key)
+    enumerations = enumerations + 1
+    return findAll(key)
+end
+markBuilt(payer)
+local free = scan({payer, mate})
+assert(not next(free) and stock==49 and portReads==2)
+mate.position.X = 4099
+for _=1,3 do assert(not next(scan({payer, mate}))) end
+hooks[endPlay][1](parameter(payer), parameter(0))
+assert(stock==70 and receipt(mate)=="BWS3:settled" and enumerations==0 and portReads==2)
+endSocket(mate,0)
+assert(stock==70 and portReads==2)
+-- The link can point at an unrelated actor by teardown time.
+restart()
+local a1, a2, wrong = actor(821,0,0), actor(822,1500,0), actor(823,2000,0)
+markBuilt(a1)
+scan({a1,a2})
+assert(stock==55)
+a1.peer=wrong
+hooks[endPlay][1](parameter(a1), parameter(0))
+assert(stock==70 and enumerations==1 and receipt(a2)=="BWS3:settled" and not receipt(wrong))
+FindAllOf = findAll
+print("Single charge and direct refund checks passed")
+
+-- A settings edit changes new connections. The old price still belongs to
+-- exactly one matching pair even when both actors have to be reloaded.
+frame.FabricationItemOrPattern = stockRecipe
+-- Include pre-release ranges above 200 m to exercise old receipts.
+for _,meters in ipairs({5,50,100,160,200,250,500}) do
+    restart()
+    buildRange,stock=meters*100,meters
+    local left,right=actor(901,0,0),actor(902,buildRange+1,0)
+    markBuilt(left)
+    scan({left,right})
+    assert(not left.peer and stock==meters)
+    right.position.X=buildRange
+    scan({left,right})
+    assert(left.peer==right and stock==0 and right.UnpairMargin==buildRange+99)
+    local tags1,tags2=savedTags(left),savedTags(right)
+    local count=removeCalls
+    restart()
+    buildRange=500
+    left,right=actor(901,0,0,"Electric",tags1),actor(902,meters*100,0,"Electric",tags2)
+    native.guard(left,buildRange)
+    native.guard(right,buildRange)
+    left.expectedRestore=math.min(50000,meters*100+24)
+    right.expectedRestore=left.expectedRestore
+    trackSocket(left)
+    trackSocket(right)
+    scan({left,right})
+    assert(left.peer==right and removeCalls==count and left.UnpairMargin>=meters*100)
+    native.guard(left,buildRange)
+    assert(left.UnpairMargin>=meters*100)
+    endSocket(right,0)
+    endSocket(left,0)
+    assert(stock==meters)
+end
+print("Configurable range, paid restoration and refund checks passed")

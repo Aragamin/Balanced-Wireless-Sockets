@@ -1,32 +1,12 @@
 -- A passive row in the stock builder. The builder owns its lifetime and layout.
 local card = {}
-local labels = {
-    en = {"In backpack", "Short by"},
-    ru = {"В рюкзаке", "Не хватает"},
-    uk = {"У рюкзаку", "Бракує"},
-    de = {"Im Rucksack", "Fehlend"},
-    fr = {"Dans le sac", "Manque"},
-    es = {"En la mochila", "Faltan"},
-    it = {"Nello zaino", "Mancano"},
-    pl = {"W plecaku", "Brakuje"},
-    pt = {"Na mochila", "Faltam"},
-    sv = {"I ryggsäcken", "Saknas"},
-    fi = {"Repussa", "Puuttuu"},
-    ja = {"所持数", "不足"},
-    zh = {"背包中", "缺少"},
-}
+local locale = require("bws_locale")
 
-local function language()
-    local lib = StaticFindObject("/Script/Engine.Default__KismetInternationalizationLibrary")
-    return lib:GetCurrentLanguage():ToString():lower():match("^%a+")
-end
-
-function card.stock(stock, count, format)
+function card.stock(stock, count, format, text)
     if type(stock) ~= "number" then return "" end
-    local ok, lang = pcall(language)
-    local text = ok and labels[lang] or labels.en
-    if stock < count then return text[2] .. "  " .. format(count - stock) end
-    return text[1] .. "  " .. format(stock)
+    text = text or locale.current()
+    if stock < count then return text.shortage .. "  " .. format(count - stock) end
+    return text.stock .. "  " .. format(stock)
 end
 
 local function valid(obj)
@@ -109,9 +89,9 @@ local function create(widget)
     return view
 end
 
-local function update(view, path, stamp, name, amount, stock, shortage)
+local function update(view, path, stamp, name, amount, stock, shortage, cable)
     if view.visible and view.path == path and view.stamp == stamp then return end
-    local cable = StaticFindObject(path)
+    cable = cable or StaticFindObject(path)
     local icon = valid(cable) and cable.Icon
     local address = icon and valid(icon) and icon:GetAddress() or false
     if view.texture ~= address then
@@ -155,16 +135,18 @@ function card.new(log)
             view.visible = false
         end
     end
+    local function render(widget, parent, ...)
+        if not view or view.owner ~= parent:GetAddress() or not valid(view.root) then
+            hide()
+            view = create(widget)
+        end
+        update(view, ...)
+    end
     local function show(widget, ...)
+        if failed then return false end
         local parent = widget.StatusContainer
-        if failed or not valid(parent) or not valid(widget.WidgetTree) then return false end
-        local ok, reason = pcall(function(...)
-            if not view or view.owner ~= parent:GetAddress() or not valid(view.root) then
-                hide()
-                view = create(widget)
-            end
-            update(view, ...)
-        end, ...)
+        if not valid(parent) or not valid(widget.WidgetTree) then return false end
+        local ok, reason = pcall(render, widget, parent, ...)
         if not ok then
             failed = true
             pcall(hide)
