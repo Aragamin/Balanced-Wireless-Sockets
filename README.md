@@ -10,7 +10,7 @@ A UE4SS mod for **The Last Caretaker** that extends the connection range for new
 
 ## Installation
 
-1. Install [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) with the `EngineTick`, `BeginPlay` and `EndPlay` hooks enabled. Version 0.6.0 targets The Last Caretaker `0.12.0.656598` (Steam build `27464364`) with UE4SS `4.0.0` (`30afe5ff`).
+1. Install [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) with the `EngineTick`, `BeginPlay` and `EndPlay` hooks enabled. Version 1.0.0 targets The Last Caretaker `0.12.0.656598` (Steam build `27464364`) with UE4SS `4.0.0` (`30afe5ff`).
 2. Download the `BalancedWirelessSockets` installation ZIP. [GitHub Releases](https://github.com/Aragamin/Balanced-Wireless-Sockets/releases)
 3. Close the game and install the ZIP using either method.
 
@@ -48,7 +48,7 @@ The range slider and construction preview follow the game language. Both Spanish
 - Количество списанного кабеля записывается в сохранение. При демонтаже любой из двух розеток мод один раз возвращает это количество в рюкзак, если вторая розетка загружена в мире.
 - При загрузке существующие пары сохраняют исходные связи. Для автоматического соединения двух уже построенных свободных розеток по-прежнему действует обычная дальность 5 м.
 
-Версия 0.6.0 рассчитана на The Last Caretaker `0.12.0.656598` (сборка Steam `27464364`) и UE4SS `4.0.0` (`30afe5ff`) с включёнными хуками `EngineTick`, `BeginPlay` и `EndPlay`. Скачайте [ZIP-архив мода](https://github.com/Aragamin/Balanced-Wireless-Sockets/releases) и закройте игру.
+Версия 1.0.0 рассчитана на The Last Caretaker `0.12.0.656598` (сборка Steam `27464364`) и UE4SS `4.0.0` (`30afe5ff`) с включёнными хуками `EngineTick`, `BeginPlay` и `EndPlay`. Скачайте [ZIP-архив мода](https://github.com/Aragamin/Balanced-Wireless-Sockets/releases) и закройте игру.
 
 - **Через Vortex.** Включите поддержку The Last Caretaker, на вкладке **Mods** нажмите **Install From File** и выберите ZIP. Включите мод и выполните **Deploy Mods**. Папка Vortex для подготовки модов должна быть на одном диске с игрой. [Расширение Vortex для The Last Caretaker](https://www.nexusmods.com/site/mods/1624)
 - **Вручную.** Распакуйте папку `BalancedWirelessSockets` в `Voyage/Binaries/Win64/ue4ss/Mods/` внутри папки игры.

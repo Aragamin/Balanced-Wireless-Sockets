@@ -4,7 +4,7 @@
 
 Run `python -B tests/package.py` from the repository root with Python 3 and lupa.lua54. Use the resulting versioned ZIP without the `-perf` suffix for regular play. The packager reads the shipping files directly from src, checks for profiling code, runs every top-level Lua test against the extracted archive and verifies that the profiler command is absent and the idle scheduler is quiet. The diagnostic packager instruments copies of main.lua and bws_paid_build.lua in memory. Keep diagnostic ZIPs out of public releases.
 
-## In-game test for 0.6.0-perf
+## In-game test for 1.0.0-perf
 
 Use a separate test world with saves backed up. Check the version and diagnostic startup messages in UE4SS.log. Let the world settle for 10 seconds, run `bws_perf hooks`, close the console and repeat a 20-second route twice. Choose a route where objects load and unload. Keep weather and movement comparable. Record frame times independently.
 

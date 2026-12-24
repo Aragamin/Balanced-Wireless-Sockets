@@ -20,7 +20,7 @@ local timers,clientPoll={},nil
 ModRef={GetSharedVariable=function() return nil end}
 function ExecuteInGameThreadWithDelay(_,fn) timers[#timers+1]=fn end
 function LoopInGameThreadWithDelay(_,fn) clientPoll=fn; return true end
-local close=settings.start(root,"0.6.0",function(m) assert(m==100) end,log)
+local close=settings.start(root,"1.0.0",function(m) assert(m==100) end,log)
 for i=1,3 do assert(table.remove(timers,1))() end
 assert(not clientPoll and #timers==0)
 close()
@@ -33,7 +33,7 @@ write("; custom\r\n[WirelessSockets]\r\nRangeMeters=87\r\nOther=42\r\n")
 meters,storage=settings.open(path,log)
 assert(meters==85 and read():find("RangeMeters=87",1,true))
 local applied
-local mod,prefs=settings.attach(storage,"0.6.0",function(m) applied=m end,log)
+local mod,prefs=settings.attach(storage,"1.0.0",function(m) applied=m end,log)
 assert(prefs:get("range")==85 and not prefs:set("range",5) and not prefs:set("range",200.5))
 assert(not prefs:set("range",137) and not prefs:set("range",205) and not prefs:set("range",250) and not prefs:set("range",500))
 for value=10,200,5 do assert(prefs:set("range",value) and applied==value) end

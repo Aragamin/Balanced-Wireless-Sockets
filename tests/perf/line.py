@@ -10,7 +10,7 @@ sys.path.insert(0, str(here.parent))
 import package
 
 scripts = "BalancedWirelessSockets/Scripts/"
-base = package.ROOT / "dist/BalancedWirelessSockets-0.6.0.zip"
+base = package.ROOT / "dist/BalancedWirelessSockets-1.0.0.zip"
 target = base.with_name(base.stem + "-line.zip")
 with ZipFile(base) as z:
     data = {n: z.read(n) for n in z.namelist()}
@@ -24,7 +24,7 @@ def change(module, old, new):
     data[name] = text.replace(old, new).encode("utf-8")
 
 data[scripts+"bws_line.lua"] = (here / "line.lua").read_bytes()
-change("main", 'local version = "0.6.0"', 'local version = "0.6.0-line"')
+change("main", 'local version = "1.0.0"', 'local version = "1.0.0-line"')
 change("bws_placement", 'require("bws_preview")', 'require("bws_line")')
 change("bws_placement", 'preview.show(component, entry, cached, log)',
        'preview.frame(component, entry, limit, now, cached)')

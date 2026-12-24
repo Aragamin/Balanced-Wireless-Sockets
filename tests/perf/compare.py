@@ -84,4 +84,4 @@ if __name__ == "__main__":
             baseline = {name: z.read(name) for name in current if name in z.namelist()}
         run("0.5.0-deep", baseline, False, args)
     if not args.baseline_only:
-        run("0.6.0", current, True, args)
+        run("1.0.0", current, True, args)

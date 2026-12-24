@@ -31,7 +31,7 @@ for _, config in ipairs(cableTypes) do
 end
 local native = require("bws_native")
 local vanillaRange = 500
-local version = "0.6.0"
+local version = "1.0.0"
 local targetRange = 10000
 local function getRange() return targetRange end
 local reported = {}
